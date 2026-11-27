@@ -1,7 +1,7 @@
 """Görev 1 Gönderici (PC-1 / Hava Aracı):
-Ham kameradan (veya --test sentetik kaynağından) kare alır, sıkıştırılmamış ham
-kare üzerinde QR kod çözer, GStreamer H.264/RTP/UDP ile videoyu gönderir ve
-ZeroMQ PUB/PULL üzerinden telemetri + RTT/2 gecikme ölçümü yapar.
+Ham kameradan (veya --test sentetik kaynağından) kare alır, GStreamer
+H.264/RTP/UDP ile videoyu alıcıya gönderir ve ZeroMQ PUB/PULL üzerinden
+FPS ile RTT/2 ağ gecikmesi telemetrisini yayınlar (QR çözümleme PC-2'de yapılır).
 """
 
 if __package__ in (None, ""):
@@ -26,7 +26,6 @@ import qrcode
 import zmq
 
 from task1_live_qr import config
-from task1_live_qr.qr_detector import QRDetector
 
 
 class SyntheticQRGenerator:
@@ -199,7 +198,7 @@ def _open_camera(camera_index: int, width: int, height: int, fps: int) -> cv2.Vi
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Görev 1 Gönderici (PC-1): GStreamer H.264/UDP + Ham Kare QR + ZeroMQ Telemetri"
+        description="Görev 1 Gönderici (PC-1): GStreamer H.264/UDP Video + ZeroMQ FPS/RTT Telemetri"
     )
     parser.add_argument(
         "--host",
@@ -304,7 +303,6 @@ def main() -> int:
         f"ZMQ PUB *:{args.telemetry_port} | ZMQ ACK PULL *:{args.ack_port}"
     )
 
-    detector = QRDetector()
     fps_window: deque[float] = deque(maxlen=60)
     frame_period = 1.0 / max(1, args.fps)
     next_deadline = time.perf_counter()
@@ -325,8 +323,6 @@ def main() -> int:
                 if frame.shape[1] != args.width or frame.shape[0] != args.height:
                     frame = cv2.resize(frame, (args.width, args.height))
 
-            qrs, qr_decode_ms = detector.detect(frame)
-
             now_perf = time.perf_counter()
             timing_state.record_sent(frame_id, now_perf)
 
@@ -342,9 +338,7 @@ def main() -> int:
             telemetry_msg = {
                 "frame_id": frame_id,
                 "sender_fps": round(sender_fps, 2),
-                "qr_decode_ms": qr_decode_ms,
                 "net_latency_ms": net_latency_ms,
-                "qrs": qrs,
             }
             try:
                 pub_sock.send_json(telemetry_msg, flags=zmq.NOBLOCK)
@@ -354,10 +348,8 @@ def main() -> int:
             now_mono = time.monotonic()
             if (now_mono - last_log_mono) >= 2.0:
                 lat_txt = f"{net_latency_ms:.2f} ms" if net_latency_ms is not None else "N/A"
-                qr_txt = ", ".join(item["data"] for item in qrs) if qrs else "-"
                 print(
-                    f"[SENDER] frame={frame_id} fps={sender_fps:.1f} "
-                    f"qr_ms={qr_decode_ms:.2f} rtt/2={lat_txt} qr=[{qr_txt}]"
+                    f"[SENDER] frame={frame_id} fps={sender_fps:.1f} rtt/2={lat_txt}"
                 )
                 last_log_mono = now_mono
 

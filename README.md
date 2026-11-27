@@ -2,7 +2,7 @@
 
 **Çelebi Faz 1 Tamamlama Projesi** — Ubuntu 24.04 LTS üzerinde çalışan **PC-1 (Hava Aracı / Gönderici)** ile **PC-2 (Yer Kontrol İstasyonu / Alıcı)** arasında iki görevden oluşan İHA görüntü işleme ve haberleşme sistemi:
 
-1. **Görev 1 (`task1_live_qr/`):** GStreamer H.264/RTP/UDP üzerinden düşük gecikmeli canlı 720p30 video aktarımı, göndericide sıkıştırılmamış ham kare üzerinden `pyzbar` ile QR kod çözümleme, ZeroMQ üzerinden gerçek zamanlı telemetri + saat senkronizasyonundan bağımsız `RTT/2` ağ gecikmesi ölçümü, alıcıda OSD ve CSV kayıtları.
+1. **Görev 1 (`task1_live_qr/`):** PC-1 tarafından GStreamer H.264/RTP/UDP üzerinden düşük gecikmeli canlı 720p30 video aktarımı, **PC-2 (Alıcı) tarafında** alınan video kareleri üzerinden `pyzbar` ile QR kod çözümleme, ZeroMQ üzerinden FPS + saat senkronizasyonundan bağımsız `RTT/2` ağ gecikmesi ölçümü, OSD çizimi ve CSV kayıtları.
 2. **Görev 2 (`task2_file_transfer/`):** İki Ubuntu bilgisayar arasında doğrudan CAT5e/CAT6 Gigabit Ethernet üzerinden ~1.5 GB görev videosunun aktarımı için `iperf3`, `rsync (SSH AES-128-GCM)`, `SCP`, `Netcat + pv` ve `HTTP` kıyaslama betiği (`benchmark.sh`) ve mühendislik raporu (`report.md`).
 
 ---
@@ -15,14 +15,12 @@
 |                   (10.0.0.1 / 24)                     |                                               |                   (10.0.0.2 / 24)                     |
 |                                                       |                                               |                                                       |
 |  [V4L2 MJPG Kamera 720p30] veya [--test Sentetik QR]  |                                               |  udpsrc (5000) -> rtph264depay -> avdec_h264          |
-|           |                                           |                                               |           |                                           |
-|           +---> [Ham Kare QR Çözümleme: pyzbar]       |                                               |           v                                           |
-|           |       (Sıkıştırılmamış kare, OSD yok)     |      ZeroMQ PUB -> SUB (Port 5001, JSON)      |  [videoconvert -> appsink]                            |
-|           |       +---> JSON {frame_id, fps, qr_ms,   | --------------------------------------------> |           |                                           |
-|           |                   net_latency_ms, qrs}    |                                               |           +---> [OSD Çizimi: Yeşil Poligon + HUD]   |
-|           v                                           |      ZeroMQ PUSH -> PULL (Port 5002, ACK)     |           +---> [CSV: qr_records.csv & metrics.csv]   |
-|  appsrc -> videoconvert -> x264enc (zerolatency)      | <-------------------------------------------- |           +---> [s: Snapshot PNG | q: Temiz Çıkış]    |
-|         -> rtph264pay -> udpsink                      |   (Her 10 karede bir frame_id ACK -> RTT/2)   |                                                       |
+|           |                                           |      ZeroMQ PUB -> SUB (Port 5001, JSON)      |           |                                           |
+|           |  JSON {frame_id, sender_fps, rtt/2}       | --------------------------------------------> |           v                                           |
+|           v                                           |                                               |  [videoconvert -> appsink]                            |
+|  appsrc -> videoconvert -> x264enc (zerolatency)      |      ZeroMQ PUSH -> PULL (Port 5002, ACK)     |           +---> [QR Çözümleme (PC-2): pyzbar]         |
+|         -> rtph264pay -> udpsink                      | <-------------------------------------------- |           +---> [OSD: Yeşil Poligon + HUD]            |
+|                                                       |   (Her 10 karede bir frame_id ACK -> RTT/2)   |           +---> [CSV: qr_records.csv & metrics.csv]   |
 +-------------------------------------------------------+                                               +-------------------------------------------------------+
 
    Görev 2 (Doğrudan Ethernet Dosya Transferi):
@@ -36,9 +34,10 @@
 1. **Video Taşıma Katmanı: GStreamer H.264/RTP/UDP (`x264enc`) vs. ZeroMQ + JPEG**
    - ZeroMQ üzerinden tek tek JPEG kare göndermek 720p30 akışta yüksek bant genişliği tüketir ve TCP head-of-line blocking nedeniyle anlık ağ takılmalarında gecikme biriktirir.
    - GStreamer `x264enc` (`tune=zerolatency speed-preset=ultrafast key-int-max=30 bitrate=2000`) + `rtph264pay config-interval=1 pt=96` + `udpsink` (~2 Mbps sabit hedef bit hızı) gerçek İHA video linklerini temsil eder, alıcıda `appsink max-buffers=1 drop=true sync=false` ile eski kare kuyruğu biriktirmez ve iki bilgisayarda GPU farkı olmadan yazılımsal olarak kararlı çalışır.
-2. **QR Çözümlemenin Göndericide (Ham Karede) Yapılması ve Alıcıda OSD Çizimi**
-   - QR kod çözümlemesi, H.264 sıkıştırmasına girmeden önce **sıkıştırılmamış ham kare** üzerinde yapılır. Böylece düşük bit hızı veya hareketli sahnelerdeki H.264 bloklaşma artefaktları QR modül kenarlarını bozmaz.
-   - Gönderici ham kareye kutu veya yazı çizmez; yalnızca QR metnini ve 4 köşe koordinatlarını ZeroMQ `PUB` (`5001`) üzerinden JSON olarak yollar. Görsel poligon ve HUD OSD çizimi alıcıda gerçekleştirilir.
+2. **QR Çözümlemenin Alıcıda (PC-2 / Yer Kontrol İstasyonu) Yapılması ve Sıfır Kaymalı OSD**
+   - Gönderici (PC-1) yalnızca ham kamera karesini H.264/RTP/UDP ile yayınlar ve hafif FPS/RTT telemetrisi yollar; böylece hava aracı tarafında ek görüntü işleme CPU yükü oluşmaz.
+   - `pyzbar` ile QR çözümleme, alıcı (PC-2) tarafında gelen video karesi üzerinde doğrudan çalıştırılır. Bu sayede yeşil QR poligonu ve metin OSD çizimi birebir aynı kareye sıfır kayma ile oturur ve telemetri gecikmesinden bağımsız çalışır.
+   - Doğrudan Gigabit Ethernet üzerinde keskin QR kenarları için varsayılan `2000 kbps` (veya ihtiyaca göre `--bitrate 3000`/`4000`) temiz H.264 çözünürlüğü sağlar.
 3. **`pyzbar` (`libzbar0`) + Ubuntu V4L2 `MJPG` FOURCC Seçimi**
    - Ubuntu V4L2 sürücüleri birçok USB ve yerleşik dizüstü kamerasında varsayılan `YUYV` formatında 720p çözünürlükte 10 FPS sınırına düşebilir. `sender.py` önce `CAP_PROP_FOURCC = MJPG`, ardından `1280x720 @ 30 FPS` ayarlayarak tam 30 FPS yakalama sağlar.
    - `pyzbar` (`libzbar0`), 720p karelerde ~13–16 ms ortalama çözümleme süresi ile 30 FPS bütçesi (33.3 ms) içinde rahatça çalışır.
@@ -63,8 +62,8 @@
 │   ├── __init__.py
 │   ├── config.py                   # Merkezi port/IP/çözünürlük ayarları ve GStreamer pipeline yardımcıları
 │   ├── qr_detector.py              # pyzbar tabanlı QRDetector sınıfı
-│   ├── sender.py                   # PC-1 Gönderici (Kamera MJPG / --test, ham QR, H.264/UDP, ZMQ PUB/PULL)
-│   ├── receiver.py                 # PC-2 Alıcı (GStreamer udpsrc, ZMQ SUB/PUSH ACK, OSD, CSV log)
+│   ├── sender.py                   # PC-1 Gönderici (Kamera MJPG / --test, H.264/UDP, ZMQ PUB/PULL)
+│   ├── receiver.py                 # PC-2 Alıcı (GStreamer udpsrc, PC-2 pyzbar QR okuma, ZMQ SUB/PUSH ACK, OSD, CSV)
 │   └── logs/
 │       └── .gitkeep
 └── task2_file_transfer/
@@ -132,7 +131,7 @@ gst-launch-1.0 videotestsrc num-buffers=90 ! video/x-raw,width=1280,height=720,f
 ip -brief link
 ```
 
-Kablolu bağlantı profiline (örnek arayüz adı `eno1` ve profil adı `Wired connection 1` veya `Kablolu bağlantı 1`) statik IP atayın. Profil adlarını görmek için `nmcli connection show` kullanabilirsiniz:
+Aşağıdaki `nmcli` komutu Ubuntu **Ayarlar → Ağ → Kablolu** altına `iha-direct` profilini **otomatik olarak kendisi ekler**; ayrıca arayüzden yeni profil eklemenize gerek yoktur. *(İsterseniz terminal yerine Ubuntu Ayarlar → Ağ → Kablolu → `+` menüsünden IPv4 yöntemini "Elle (Manual)" seçip Ağ Geçidini (Gateway) boş bırakarak aynı profili elle de oluşturabilirsiniz.)*
 
 - **PC-1 (Hava Aracı / Gönderici — `10.0.0.1/24`):**
   ```bash
@@ -230,7 +229,7 @@ Ayrıntılı mühendislik analizi ve kıyaslama şablonu için [task2_file_trans
 
 | Test Ortamı & Mod | Çözünürlük & Bitrate | Ortalama Sender FPS | Ortalama Receiver FPS | Net Latency (`RTT/2`) | Ortalama QR Çözümleme | Çözülen Benzersiz QR | Durum |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Localhost (`127.0.0.1`, `--test`, 8 sn headless)** | 1280x720 @ 30 FPS (`2000 kbps`) | **29.97 FPS** | **30.05 FPS** | **0.47 ms** (`0.38–0.55 ms`) | **15.75 ms** (`metrics.csv`) / **13.76 ms** (`qr_records.csv`) | **2** (`QR-001`, `QR-002` — 5 log satırı) | **Doğrulandı** |
+| **Localhost (`127.0.0.1`, `--test`, 8 sn headless, QR PC-2'de)** | 1280x720 @ 30 FPS (`2000 kbps`) | **30.00 FPS** | **30.01 FPS** | **1.02 ms** (`0.77–1.24 ms`) | **14.53 ms** (`metrics.csv`) / **14.20 ms** (`qr_records.csv`) | **2** (`QR-001`, `QR-002` — 5 log satırı) | **Doğrulandı** |
 | **İki PC Doğrudan Ethernet (`10.0.0.1 ↔ 10.0.0.2`, `--test`)** | 1280x720 @ 30 FPS (`2000 kbps`) | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Bekliyor_ |
 | **İki PC Doğrudan Ethernet (`10.0.0.1 ↔ 10.0.0.2`, Kamera MJPG)** | 1280x720 @ 30 FPS (`2000 kbps`) | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Ölçülecek_ | _Bekliyor_ |
 

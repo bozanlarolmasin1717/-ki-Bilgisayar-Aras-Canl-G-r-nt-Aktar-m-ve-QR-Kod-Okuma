@@ -1,7 +1,7 @@
 """Görev 1 Alıcı (PC-2 / Yer Kontrol İstasyonu):
-GStreamer RTP/UDP H.264 akışını çözer, ZeroMQ SUB üzerinden telemetri alır,
-belirli aralıklarla ACK dönerek RTT/2 ölçümünü tamamlar, OSD çizer ve
-CSV metrik/QR kayıtlarını oluşturur.
+GStreamer RTP/UDP H.264 akışını çözer, alınan kare üzerinde pyzbar ile QR kod
+okur, ZeroMQ SUB üzerinden gönderici FPS/RTT telemetrisini alır, ACK dönerek
+RTT/2 ölçümünü tamamlar, OSD çizer ve CSV metrik/QR kayıtlarını oluşturur.
 """
 
 if __package__ in (None, ""):
@@ -26,6 +26,7 @@ import numpy as np
 import zmq
 
 from task1_live_qr import config
+from task1_live_qr.qr_detector import QRDetector
 
 
 class TelemetryState:
@@ -105,67 +106,66 @@ def _open_csv_writer(path: Path, header: list[str]) -> tuple[Any, Any]:
 
 def draw_osd(
     frame: np.ndarray,
+    qrs: list[dict[str, Any]],
+    qr_decode_ms: float,
     telemetry: dict[str, Any],
     receiver_fps: float,
     unique_qr_count: int,
     stale: bool,
 ) -> np.ndarray:
-    """Alınan kare üzerine QR poligonlarını ve yarı saydam telemetri HUD kutusunu çizer."""
+    """Alınan kare üzerine PC-2'de çözülen QR poligonlarını ve yarı saydam HUD kutusunu çizer."""
     out = frame.copy()
 
-    if not stale:
-        for qr_item in telemetry.get("qrs", []) or []:
-            poly_pts = qr_item.get("polygon")
-            qr_text = str(qr_item.get("data", ""))
-            if poly_pts and len(poly_pts) >= 3:
-                pts = np.array(poly_pts, dtype=np.int32).reshape((-1, 1, 2))
-                cv2.polylines(out, [pts], isClosed=True, color=(0, 255, 0), thickness=2)
-                anchor_x = int(min(p[0] for p in poly_pts))
-                anchor_y = int(min(p[1] for p in poly_pts))
-            else:
-                rect = qr_item.get("rect", [20, 40, 100, 100])
-                anchor_x, anchor_y = int(rect[0]), int(rect[1])
+    for qr_item in qrs:
+        poly_pts = qr_item.get("polygon")
+        qr_text = str(qr_item.get("data", ""))
+        if poly_pts and len(poly_pts) >= 3:
+            pts = np.array(poly_pts, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(out, [pts], isClosed=True, color=(0, 255, 0), thickness=2)
+            anchor_x = int(min(p[0] for p in poly_pts))
+            anchor_y = int(min(p[1] for p in poly_pts))
+        else:
+            rect = qr_item.get("rect", [20, 40, 100, 100])
+            anchor_x, anchor_y = int(rect[0]), int(rect[1])
 
-            if qr_text:
-                (tw, th), _ = cv2.getTextSize(qr_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                text_x = max(8, anchor_x)
-                text_y = max(th + 12, anchor_y - 8)
-                cv2.rectangle(
-                    out,
-                    (text_x - 4, text_y - th - 6),
-                    (text_x + tw + 6, text_y + 6),
-                    (0, 0, 0),
-                    -1,
-                )
-                cv2.putText(
-                    out,
-                    qr_text,
-                    (text_x, text_y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 0),
-                    2,
-                    cv2.LINE_AA,
-                )
+        if qr_text:
+            (tw, th), _ = cv2.getTextSize(qr_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            text_x = max(8, anchor_x)
+            text_y = max(th + 12, anchor_y - 8)
+            cv2.rectangle(
+                out,
+                (text_x - 4, text_y - th - 6),
+                (text_x + tw + 6, text_y + 6),
+                (0, 0, 0),
+                -1,
+            )
+            cv2.putText(
+                out,
+                qr_text,
+                (text_x, text_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
 
-    sender_fps = telemetry.get("sender_fps")
-    net_lat = telemetry.get("net_latency_ms")
-    qr_ms = telemetry.get("qr_decode_ms")
+    sender_fps = telemetry.get("sender_fps") if not stale else None
+    net_lat = telemetry.get("net_latency_ms") if not stale else None
 
     sender_fps_str = f"{float(sender_fps):.1f}" if isinstance(sender_fps, (int, float)) else "N/A"
     lat_str = f"{float(net_lat):.2f} ms" if isinstance(net_lat, (int, float)) else "N/A"
-    qr_ms_str = f"{float(qr_ms):.2f} ms" if isinstance(qr_ms, (int, float)) else "N/A"
 
     lines = [
         f"Sender FPS       : {sender_fps_str}",
         f"Receiver FPS     : {receiver_fps:.1f}",
         f"Net Latency RTT/2: {lat_str}",
-        f"QR Decode        : {qr_ms_str}",
+        f"QR Decode (PC-2) : {qr_decode_ms:.2f} ms",
         f"Total Unique QR  : {unique_qr_count}",
     ]
 
     overlay = out.copy()
-    cv2.rectangle(overlay, (12, 12), (375, 165), (0, 0, 0), -1)
+    cv2.rectangle(overlay, (12, 12), (390, 165), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.6, out, 0.4, 0, out)
 
     y = 38
@@ -187,7 +187,7 @@ def draw_osd(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Görev 1 Alıcı (PC-2 / YKİ): GStreamer H.264/UDP + OSD + ZeroMQ ACK + CSV Log"
+        description="Görev 1 Alıcı (PC-2 / YKİ): GStreamer H.264/UDP + PC-2 QR Çözümleme + OSD + ZeroMQ ACK + CSV"
     )
     parser.add_argument(
         "--sender-ip",
@@ -274,10 +274,12 @@ def main() -> int:
     tel_thread.start()
 
     print(
-        f"[RECEIVER] Dinlemede -> UDP :{args.video_port} | ZMQ SUB {args.sender_ip}:{args.telemetry_port} | "
+        f"[RECEIVER] Dinlemede (QR çözümleme PC-2 üzerinde) -> UDP :{args.video_port} | "
+        f"ZMQ SUB {args.sender_ip}:{args.telemetry_port} | "
         f"ZMQ ACK PUSH {args.sender_ip}:{args.ack_port} | headless={args.headless}"
     )
 
+    detector = QRDetector()
     fps_window: deque[float] = deque(maxlen=60)
     last_qr_logged_at: dict[str, float] = {}
     unique_qrs: set[str] = set()
@@ -306,41 +308,40 @@ def main() -> int:
             else:
                 receiver_fps = 0.0
 
+            qrs, qr_decode_ms = detector.detect(frame)
+
             telemetry, updated_mono = telemetry_state.snapshot()
             stale = (updated_mono == 0.0) or ((now_mono - updated_mono) > 1.0)
             now_iso = datetime.now().isoformat(timespec="milliseconds")
 
-            if not stale:
-                qrs = telemetry.get("qrs", []) or []
-                frame_id_val = telemetry.get("frame_id", "")
-                qr_decode_val = telemetry.get("qr_decode_ms", "")
-                net_lat_val = telemetry.get("net_latency_ms")
-                net_lat_csv = "" if net_lat_val is None else net_lat_val
+            frame_id_val = telemetry.get("frame_id", frame_count) if not stale else frame_count
+            net_lat_val = telemetry.get("net_latency_ms") if not stale else None
+            net_lat_csv = "" if net_lat_val is None else net_lat_val
 
-                wrote_qr = False
-                for qr_item in qrs:
-                    qr_data = str(qr_item.get("data", "")).strip()
-                    if not qr_data:
-                        continue
-                    unique_qrs.add(qr_data)
-                    prev_ts = last_qr_logged_at.get(qr_data)
-                    if prev_ts is None or (now_mono - prev_ts) >= config.QR_COOLDOWN_SEC:
-                        qr_writer.writerow(
-                            [now_iso, frame_id_val, qr_data, qr_decode_val, net_lat_csv]
-                        )
-                        last_qr_logged_at[qr_data] = now_mono
-                        wrote_qr = True
-                        print(f"[RECEIVER][QR] frame={frame_id_val} data={qr_data!r}")
-                if wrote_qr:
-                    qr_handle.flush()
+            wrote_qr = False
+            for qr_item in qrs:
+                qr_data = str(qr_item.get("data", "")).strip()
+                if not qr_data:
+                    continue
+                unique_qrs.add(qr_data)
+                prev_ts = last_qr_logged_at.get(qr_data)
+                if prev_ts is None or (now_mono - prev_ts) >= config.QR_COOLDOWN_SEC:
+                    qr_writer.writerow(
+                        [now_iso, frame_id_val, qr_data, qr_decode_ms, net_lat_csv]
+                    )
+                    last_qr_logged_at[qr_data] = now_mono
+                    wrote_qr = True
+                    print(
+                        f"[RECEIVER][QR] frame={frame_id_val} data={qr_data!r} "
+                        f"decode_ms={qr_decode_ms:.2f}"
+                    )
+            if wrote_qr:
+                qr_handle.flush()
 
             if (now_mono - last_metric_log) >= 1.0:
                 sender_fps_val = telemetry.get("sender_fps", "") if not stale else ""
-                net_lat_val = telemetry.get("net_latency_ms") if not stale else None
-                qr_decode_val = telemetry.get("qr_decode_ms", "") if not stale else ""
-                net_lat_csv = "" if net_lat_val is None else net_lat_val
                 metrics_writer.writerow(
-                    [now_iso, sender_fps_val, round(receiver_fps, 2), net_lat_csv, qr_decode_val]
+                    [now_iso, sender_fps_val, round(receiver_fps, 2), net_lat_csv, qr_decode_ms]
                 )
                 metrics_handle.flush()
                 last_metric_log = now_mono
@@ -348,17 +349,18 @@ def main() -> int:
             if (now_mono - last_console_log) >= 2.0:
                 sfps = telemetry.get("sender_fps") if not stale else None
                 lat = telemetry.get("net_latency_ms") if not stale else None
-                qms = telemetry.get("qr_decode_ms") if not stale else None
                 print(
                     f"[RECEIVER] rx_frames={frame_count} rx_fps={receiver_fps:.1f} "
                     f"tx_fps={sfps if sfps is not None else 'N/A'} "
                     f"rtt/2={f'{lat:.2f}ms' if isinstance(lat, (int, float)) else 'N/A'} "
-                    f"qr_ms={qms if qms is not None else 'N/A'} unique_qr={len(unique_qrs)}"
+                    f"qr_ms={qr_decode_ms:.2f} unique_qr={len(unique_qrs)}"
                 )
                 last_console_log = now_mono
 
             if not args.headless:
-                display = draw_osd(frame, telemetry, receiver_fps, len(unique_qrs), stale)
+                display = draw_osd(
+                    frame, qrs, qr_decode_ms, telemetry, receiver_fps, len(unique_qrs), stale
+                )
                 cv2.imshow("IKI PC Canli Goruntu & QR (YKI)", display)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
