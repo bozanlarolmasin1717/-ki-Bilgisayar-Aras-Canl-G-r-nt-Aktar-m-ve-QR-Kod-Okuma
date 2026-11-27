@@ -1,0 +1,8 @@
+# UYARI: OpenCV KESINLIKLE pip uzerinden (opencv-python / opencv-contrib-python) KURULMAMALIDIR!
+# PyPI paketleri GStreamer destegi kapali gelir ve canli video pipeline'i calismaz.
+# OpenCV mutlaka Ubuntu sistem deposundan (sudo apt install python3-opencv) kurulmali
+# ve sanal ortam ./setup_ubuntu.sh ile --system-site-packages bayragiyla olusturulmalidir.
+
+pyzbar
+pyzmq
+qrcode[pil]

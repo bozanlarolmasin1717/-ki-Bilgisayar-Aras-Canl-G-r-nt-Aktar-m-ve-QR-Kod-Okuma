@@ -221,3 +221,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==============================================================================
+# Proje ozel kurallar (Gorev 1 loglari & Gorev 2 buyuk test video dosyalari)
+# ==============================================================================
+task1_live_qr/logs/*
+!task1_live_qr/logs/.gitkeep
+
+task2_file_transfer/*.mp4
+task2_file_transfer/*.mkv
+task2_file_transfer/*.avi
+task2_file_transfer/*.bin
+task2_file_transfer/test_video*
+task2_file_transfer/received_video*
+
+*.mp4
+*.mkv
+*.bin
